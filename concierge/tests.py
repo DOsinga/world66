@@ -678,6 +678,14 @@ class MailReplyTest(SimpleTestCase):
         self.assertIn("Kayak the Istián", body)
         self.assertEqual(usage.summary()["totals"]["turns"], 1)
 
+    def test_the_agent_reads_the_subject_too(self):
+        _, agent_reply, _ = self.run_handle(received(subject="7 dagen in Suriname",
+                                                     text="Kun je 2 leuke tours voorstellen"))
+
+        question = agent_reply.call_args.args[0][0]["content"]
+        self.assertIn("7 dagen in Suriname", question)
+        self.assertIn("Kun je 2 leuke tours voorstellen", question)
+
     def test_a_drafted_enquiry_comes_with_a_link_to_send_it(self):
         token = outreach.sign_draft({"subject": "Kayak", "message": "Two of us.",
                                      "providers": ["northamerica/nicaragua/x"]})

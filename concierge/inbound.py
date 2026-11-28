@@ -132,8 +132,11 @@ def refusal(message):
 
 
 def _text(message):
+    """What the agent reads. The subject is part of the question: people put
+    'Seven days in Suriname' there and 'Can you suggest two tours?' below."""
     text = message.get("text") or re.sub(r"<[^>]+>", " ", message.get("html") or "")
-    return text.strip()[:MAX_TEXT]
+    subject = str(message.get("subject") or "").strip()
+    return (f"Subject: {subject}\n\n" if subject else "") + text.strip()[:MAX_TEXT]
 
 
 def compose(message, text, extras):

@@ -702,6 +702,13 @@ class MailReplyTest(SimpleTestCase):
         self.assertEqual(inbound._references(message),
                          ["<a@gmail.com>", "<b@ses.com>", "<c@gmail.com>", "<d@ses.com>"])
 
+    def test_references_given_as_json_text_go_out_as_plain_ids(self):
+        message = received(headers={"references": '["<a@gmail.com>","<b@ses.com>"]'})
+        _, _, send = self.run_handle(message)
+
+        self.assertEqual(send.call_args.kwargs["headers"]["References"],
+                         "<a@gmail.com> <b@ses.com> <m2@example.com>")
+
     def test_the_thread_is_read_back_when_the_reply_does_not_quote_it(self):
         first = {"message_id": "<a@gmail.com>", "id": "r1"}
         ours = {"message_id": "<b@ses.com>", "id": "s1", "from": "World66 concierge <concierge@world66.ai>"}

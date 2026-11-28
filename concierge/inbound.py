@@ -98,10 +98,20 @@ def _header(message, name):
 
 
 def _references(message):
-    value = (message.get("headers") or {}).get("references")
-    if isinstance(value, list):
-        return [str(v) for v in value]
-    return str(value or "").split()
+    """The message ids this mail refers to, oldest first.
+
+    Read as <...> tokens wherever they appear, because clients write the field
+    in more ways than they should (one wrote a JSON list inside the brackets).
+    """
+    headers = message.get("headers") or {}
+    raw = [headers.get("references"), headers.get("in-reply-to")]
+    text = " ".join(" ".join(map(str, v)) if isinstance(v, list) else str(v or "") for v in raw)
+    seen, ids = set(), []
+    for token in re.findall(r"<([^<>\s\"\[\],]+@[^<>\s\"\[\],]+)>", text):
+        if token not in seen:
+            seen.add(token)
+            ids.append(f"<{token}>")
+    return ids
 
 
 def our_address():
@@ -132,11 +142,82 @@ def refusal(message):
     return ""
 
 
-def _text(message):
+def _list(url):
+    rows, after = [], None
+    for _ in range(20):
+        request = urllib.request.Request(
+            f"{url}?limit=100" + (f"&after={after}" if after else ""),
+            headers={"Authorization": f"Bearer {mail.api_key()}", "User-Agent": mail.USER_AGENT},
+        )
+        with urllib.request.urlopen(request, timeout=mail.TIMEOUT) as response:
+            page = json.loads(response.read().decode("utf-8"))
+        rows += page.get("data", [])
+        if not page.get("has_more") or not page.get("data"):
+            break
+        after = page["data"][-1]["id"]
+    return rows
+
+
+def _our_text(text):
+    """Our earlier reply, without the enquiry we attached and the footer."""
+    return re.split(r"\n(?:The enquiry, to |--\n)", text or "", maxsplit=1)[0].strip()
+
+
+def history(message):
+    """The conversation so far, rebuilt from Resend, plus this message.
+
+    Not every client quotes the earlier mail under a reply (Meelboek, like a
+    chat, does not), so the thread is read back from Resend by the ids in
+    References. Resend keeps mail for a few weeks, which is longer than a
+    conversation about a trip needs; when it has forgotten, the agent reads
+    whatever the mail itself quotes. Nothing is stored here.
+    """
+    turns = []
+    refs = set(_references(message))
+    if refs and mail.api_key():
+        try:
+            received = {r.get("message_id"): ("user", API + r["id"])
+                        for r in _list(API.rstrip("/"))}
+            sent = {r.get("message_id"): ("assistant", "https://api.resend.com/emails/" + r["id"])
+                    for r in _list("https://api.resend.com/emails")
+                    if our_address() in (r.get("from") or "").lower()}
+            known = {**received, **sent}
+            for ref in _references(message):
+                if ref not in known:
+                    continue
+                role, url = known[ref]
+                request = urllib.request.Request(url, headers={
+                    "Authorization": f"Bearer {mail.api_key()}", "User-Agent": mail.USER_AGENT})
+                with urllib.request.urlopen(request, timeout=mail.TIMEOUT) as response:
+                    earlier = json.loads(response.read().decode("utf-8"))
+                text = _our_text(earlier.get("text")) if role == "assistant" else _text(earlier, quoted=False)
+                if text:
+                    turns.append({"role": role, "content": text})
+        except (urllib.error.URLError, ValueError, KeyError, OSError):
+            logger.exception("concierge mail: could not read the thread back")
+            turns = []
+    turns.append({"role": "user", "content": _text(message, quoted=not turns)})
+    # The API wants turns to alternate and to start with the traveller.
+    merged = []
+    for turn in turns:
+        if merged and merged[-1]["role"] == turn["role"]:
+            merged[-1]["content"] += "\n\n" + turn["content"]
+        else:
+            merged.append(dict(turn))
+    while merged and merged[0]["role"] != "user":
+        merged.pop(0)
+    return merged
+
+
+def _text(message, quoted=True):
     """What the agent reads. The subject is part of the question: people put
     'Seven days in Suriname' there and 'Can you suggest two tours?' below."""
-    text = message.get("text") or re.sub(r"<[^>]+>", " ", message.get("html") or "")
+    text = (message.get("text") or re.sub(r"<[^>]+>", " ", message.get("html") or "")
+            if quoted else new_text(message))
+    text = re.split(r"\n-- \n", text, maxsplit=1)[0]  # a signature
     subject = str(message.get("subject") or "").strip()
+    if subject.lower().startswith("re:"):
+        subject = ""
     return (f"Subject: {subject}\n\n" if subject else "") + text.strip()[:MAX_TEXT]
 
 
@@ -327,7 +408,7 @@ def handle(email_id):
     turn = len(_references(message)) // 2 + 1
     started = time.monotonic()
     try:
-        text, extras = agent.reply([{"role": "user", "content": _text(message)}], channel="mail")
+        text, extras = agent.reply(history(message), channel="mail")
     except Exception:
         logger.exception("concierge mail: the agent failed")
         usage.record_turn(model, turn, started, channel="mail")

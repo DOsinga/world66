@@ -696,6 +696,51 @@ class MailReplyTest(SimpleTestCase):
         self.assertIn("Kayak the Istián", body)
         self.assertEqual(usage.summary()["totals"]["turns"], 1)
 
+    def test_a_mangled_references_field_still_yields_the_ids(self):
+        message = received(headers={"references": [
+            '<["<a@gmail.com>","<b@ses.com>"]> <c@gmail.com> <d@ses.com>']})
+        self.assertEqual(inbound._references(message),
+                         ["<a@gmail.com>", "<b@ses.com>", "<c@gmail.com>", "<d@ses.com>"])
+
+    def test_the_thread_is_read_back_when_the_reply_does_not_quote_it(self):
+        first = {"message_id": "<a@gmail.com>", "id": "r1"}
+        ours = {"message_id": "<b@ses.com>", "id": "s1", "from": "World66 concierge <concierge@world66.ai>"}
+        details = {
+            inbound.API + "r1": {"text": "Seven days in Suriname, jungle please", "subject": "Suriname"},
+            "https://api.resend.com/emails/s1": {
+                "text": "Try Cardy Adventures.\n\nThe enquiry, to Cardy:\nblah\n\n--\nI'm an AI"},
+        }
+
+        class Response:
+            def __init__(self, body):
+                self.body = body
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def read(self):
+                return json.dumps(self.body).encode()
+
+        def fake_open(request, timeout):
+            url = request.full_url.split("?")[0]
+            if url == inbound.API.rstrip("/"):
+                return Response({"data": [first]})
+            if url == "https://api.resend.com/emails":
+                return Response({"data": [ours]})
+            return Response(details[url])
+
+        reply = received(text="schrijf de aanvraag maar\n\n-- \nSent with Meelboek",
+                         subject="Re: Suriname",
+                         headers={"references": ["<a@gmail.com> <b@ses.com>"]})
+        with mock.patch("urllib.request.urlopen", side_effect=fake_open), \
+             mock.patch.object(mail, "api_key", return_value="key"):
+            turns = inbound.history(reply)
+
+        self.assertEqual([t["role"] for t in turns], ["user", "assistant", "user"])
+        self.assertIn("Suriname", turns[0]["content"])
+        self.assertEqual(turns[1]["content"], "Try Cardy Adventures.")
+        self.assertEqual(turns[2]["content"], "schrijf de aanvraag maar")
+
     def test_an_empty_answer_is_not_mailed(self):
         outcome, _, send = self.run_handle(received(), reply=("  ", {"usage": {}}))
 

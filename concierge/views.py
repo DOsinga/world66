@@ -1,4 +1,5 @@
 import json
+import os
 import secrets
 import time
 
@@ -7,12 +8,13 @@ from django.core import signing
 from django.core.cache import caches
 from django.http import Http404, JsonResponse
 from django.shortcuts import redirect, render
+from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
 
 from guide import github
 from guide.models import load_page
 
-from . import agent, mail, outreach, usage
+from . import agent, inbound, mail, outreach, usage
 from .preview import COOKIE_MAX_AGE, COOKIE_NAME, is_enabled, make_token, preview_key
 
 MAX_MESSAGES = 40
@@ -71,6 +73,29 @@ def preview(request):
     )
     response.headers["Referrer-Policy"] = "no-referrer"
     return response
+
+
+@csrf_exempt
+@require_POST
+def mail_inbound(request):
+    """Resend's webhook for mail to the concierge's address.
+
+    Answering takes as long as a chat turn, longer than a webhook should wait,
+    so this only checks the signature and hands the message on.
+    """
+    secret = (settings.RESEND_WEBHOOK_SECRET or "").strip()
+    if not secret:
+        raise Http404
+    if not inbound.signature_ok(request.headers, request.body, secret):
+        return JsonResponse({"error": "bad signature"}, status=401)
+    try:
+        event = json.loads(request.body.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return JsonResponse({"error": "malformed"}, status=400)
+    email_id = str((event.get("data") or {}).get("email_id") or "")
+    if event.get("type") == "email.received" and email_id:
+        inbound.handle_later(email_id)
+    return JsonResponse({"ok": True})
 
 
 def stats(request):
@@ -133,19 +158,12 @@ def chat(request):
     try:
         text, extras = agent.reply(history, path)
     except Exception:
-        usage.record("turn", status="error", turn=turn, model=model,
-                     ms=int((time.monotonic() - started) * 1000))
+        usage.record_turn(model, turn, started)
         return JsonResponse(
             {"error": "The concierge could not answer just now. Please try again."},
             status=502,
         )
-    counts = extras.get("usage") or {}
-    tokens = {name: counts.get(name, 0) for name in agent.USAGE_FIELDS}
-    usage.record(
-        "turn", status="ok", turn=turn, path=logged_path, model=model,
-        ms=int((time.monotonic() - started) * 1000), tools=counts.get("tools", []),
-        draft=bool(extras.get("draft")), cost=usage.cost(model, tokens), **tokens,
-    )
+    usage.record_turn(model, turn, started, extras, path=logged_path)
     return JsonResponse({
         "reply": text,
         "brief": extras.get("brief"),
@@ -210,7 +228,13 @@ def enquiry(request):
     token = outreach.sign_confirmation({"draft": draft, "traveller": traveller})
     confirm_url = request.build_absolute_uri(f"/concierge/confirm/{token}")
     subject, body = outreach.build_confirmation(draft, providers, traveller, confirm_url)
-    if not mail.send(email, subject, body):
+    # The same approval as the concierge offers by mail: a client that knows
+    # agent actions shows a button, and replying "send" works anywhere.
+    label = ("Send the enquiry to " + ", ".join(p.title for p in providers)).replace('"', "'")
+    ident = inbound.offer(outreach.confirmation_id(token), token, email.lower(), label)
+    headers = mail.agent_headers()
+    headers["Agent-Action-Offer"] = f'id={ident}; label="{label}"; reply=send'
+    if not mail.send(email, subject, body, headers=headers):
         return JsonResponse(
             {"error": "We could not send the confirmation. Please try again."}, status=502
         )
@@ -262,24 +286,48 @@ def confirm(request, token):
         return render(request, "concierge/confirm.html",
                       dict(context, failed=True), status=503)
 
+    base_url = request.build_absolute_uri("/").rstrip("/")
+    sent, providers, already = deliver(token, payload, base_url)
+    if already:
+        context["already"] = True
+        return render(request, "concierge/confirm.html", context)
+
+    return render(request, "concierge/sent.html", {
+        "sent": sent,
+        "failed": [p for p in providers if p not in sent],
+        "traveller": traveller,
+    })
+
+
+def deliver(token, payload, base_url):
+    """Send a confirmed enquiry to every operator that has not had it yet.
+
+    Returns (sent, attempted, already): the operators it reached, the ones it
+    tried, and whether all of them had already been sent this enquiry. Used by
+    the confirm page and by an approval that arrives by mail.
+    """
+    draft = payload.get("draft") or {}
+    traveller = payload.get("traveller") or {}
+    providers, _ = outreach.resolve_providers(draft.get("providers"))
     sent = []
     with outreach.locked_ledger() as ledger:
         sent_paths = outreach.sent_provider_paths(token, ledger)
         providers = [p for p in providers if p.path not in sent_paths]
         if not providers:
-            context["already"] = True
-            return render(request, "concierge/confirm.html", context)
-
+            return [], [], True
         for provider in providers:
-            page_url = request.build_absolute_uri(f"/{provider.path}")
+            page_url = f"{base_url}/{provider.path}"
             optout_token = signing.dumps(provider.path, salt=outreach.OPTOUT_SALT)
-            optout_url = request.build_absolute_uri(f"/concierge/no-enquiries/{optout_token}")
+            optout_url = f"{base_url}/concierge/no-enquiries/{optout_token}"
             subject, body = outreach.build_enquiry(
                 provider, draft, traveller, page_url, optout_url
             )
+            # For testing: every operator enquiry goes to this address instead.
+            redirect = os.environ.get("CONCIERGE_ENQUIRY_REDIRECT", "").strip()
             message_id = mail.send(
-                outreach.provider_email(provider), subject, body,
+                redirect or outreach.provider_email(provider), subject, body,
                 reply_to=traveller.get("email", ""),
+                headers=mail.agent_headers(on_behalf_of=traveller.get("email", "")),
             )
             outreach.record(
                 outreach.ledger_entry(provider, traveller, draft, token, message_id),
@@ -287,13 +335,8 @@ def confirm(request, token):
             )
             if message_id:
                 sent.append(provider)
-
     usage.record("sent", providers=len(sent))
-    return render(request, "concierge/sent.html", {
-        "sent": sent,
-        "failed": [p for p in providers if p not in sent],
-        "traveller": traveller,
-    })
+    return sent, providers, False
 
 
 def no_enquiries(request, token):

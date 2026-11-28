@@ -12,13 +12,14 @@ back with each turn.
 """
 
 import json
+import re
 import os
 
 from django.conf import settings
 
 from guide.models import CONTENT_DIR, build_city_tag_index, find_tagged_pois, load_page
 
-from . import outreach
+from . import languages, outreach
 
 MODEL = os.environ.get("CONCIERGE_MODEL", "claude-sonnet-5")
 MAX_TOKENS = 700
@@ -78,6 +79,9 @@ Getting in touch:
 - When the traveller wants to approach an operator, call `draft_enquiry`. Write
   the message in their voice, first person, with the facts an operator needs to
   quote: dates, numbers, what they want, anything that rules an option out.
+- The enquiry is always in English, whatever language you and the traveller
+  use, and where the operators' language is not English, add the same text in
+  their language as `message_local`. Talk to the traveller in their language.
 - The draft appears on screen with a form for their name and address. Say in
   one line that they review it there and confirm by email; do not repeat the
   draft in your message.
@@ -85,6 +89,40 @@ Getting in touch:
   goes out only after they confirm by email.
 - Five operators is the limit, and only ones that publish an address in the
   guide. If one is dropped, say so plainly and offer another.
+"""
+
+# Appended for a conversation by email. It overrides the chat-window rules above.
+MAIL_CHANNEL = """
+
+You are answering by email this time, not in the chat window. This overrides
+the rules above where they differ:
+- Plain text. No markdown: no asterisks, no backticks. Short dashed lines are
+  fine for a list.
+- Up to 200 words. Answer everything they asked in this one mail; they may not
+  write again soon.
+- The subject line is part of their message: it often names the place. Don't
+  repeat it at the top of your reply.
+- Look in the guide first and suggest something concrete from what you know.
+  Ask at most one question, at the end, and only if you cannot suggest anything
+  without the answer.
+- Write in the language they wrote in. Begin your reply with one line
+  `lang: xx`, the two-letter code of that language (en, nl, es, fr, de, pt,
+  it). It is removed before the mail goes out.
+- Earlier messages in the conversation appear quoted below their new text.
+  Read them for context, and answer only the newest.
+- Nothing is shown as a card. When you call `save_brief`, sum the brief up in
+  two or three lines of your reply.
+- When you call `draft_enquiry`, the enquiry itself is added below your reply,
+  with the operators it goes to. Tell them in one line to read it below and
+  reply "send" (or "verstuur") if it is right; nothing goes out until they do.
+  There is no link and no form: we already have their address. If a later mail
+  seems to approve it but reached you anyway, it was not recognised as an
+  approval: ask them to reply with just the word "send". Never mention a link. Do not repeat the draft, and only
+  say it goes to operators the tool accepted.
+- Links are full addresses: https://world66.ai followed by the path.
+- Sign off with: World66 concierge
+- Never write the enquiry or the approval instructions into your reply: both
+  are added below it in their language.
 """
 
 TOOLS = [
@@ -156,10 +194,18 @@ TOOLS = [
                 "message": {
                     "type": "string",
                     "description": (
-                        "The enquiry itself, written as the traveller: what "
-                        "they want, when, how many, and what they need to know "
-                        "to decide. No greeting and no sign-off — those are "
-                        "added around it."
+                        "The enquiry itself, in English, written as the "
+                        "traveller: what they want, when, how many, and what "
+                        "they need to know to decide. No greeting and no "
+                        "sign-off — those are added around it."
+                    ),
+                },
+                "message_local": {
+                    "type": "string",
+                    "description": (
+                        "The same enquiry in the operators' own language, "
+                        "when that is not English (the `language` the tools "
+                        "give for each operator). Leave it out for English."
                     ),
                 },
             },
@@ -217,6 +263,7 @@ def _provider_summary(poi):
         "path": poi.path,
         "activity": poi.activity_label,
         "snippet": poi.meta.get("snippet", ""),
+        "language": languages.NAMES[languages.of_page(poi.path)],
     }
     for field in PROVIDER_FIELDS:
         value = poi.meta.get(field)
@@ -227,10 +274,33 @@ def _provider_summary(poi):
     return out
 
 
+def _pages_named(query, depth=5):
+    """Destination pages whose file is named like the query ('Wales' -> wales.md).
+
+    A fallback for when the search index has nothing, so that an empty or stale
+    index never makes the concierge say the guide does not cover a country.
+    """
+    slug = re.sub(r"[^a-z0-9]+", "_", str(query or "").lower()).strip("_")
+    if not slug:
+        return []
+    found = []
+    for level in range(1, depth + 1):
+        for md in sorted(CONTENT_DIR.glob("/".join(["*"] * (level - 1) + [f"{slug}.md"]))):
+            page = load_page(str(md.relative_to(CONTENT_DIR))[:-3])
+            if page:
+                found.append({"title": page.title, "url": "/" + page.path,
+                              "page_type": page.page_type, "location": ""})
+        if found:
+            break
+    return found[:5]
+
+
 def tool_search_guide(query):
     from guide.views import _search_results
 
     results = _search_results(str(query or "")[:120])[:12]
+    if not results:
+        results = _pages_named(query)
     if not results:
         return "No pages matched. Try fewer or different words."
     return json.dumps([
@@ -302,10 +372,23 @@ def _build_draft(tool_input):
         reasons = "; ".join(dropped) or "none of those are operators in the guide"
         return None, f"Nothing to send: {reasons}. Suggest other operators."
 
+    # Operators get English and their own language, so one draft cannot mix
+    # countries that speak different languages.
+    local = {languages.of_page(p.path) for p in providers}
+    if len(local) > 1:
+        return None, ("Those operators speak different languages. Write one enquiry per "
+                      "language: " + ", ".join(sorted(languages.NAMES[l] for l in local)) + ".")
+    lang = local.pop()
+    message_local = str(tool_input.get("message_local") or "").strip()[:outreach.MAX_BODY]
+    if lang != "en" and not message_local:
+        return None, (f"Add message_local: the same enquiry in {languages.NAMES[lang]}, the "
+                      "operators' language. The message itself stays in English.")
     draft = {
         "subject": str(tool_input.get("subject") or "").strip()[:outreach.MAX_SUBJECT],
         "message": str(tool_input.get("message") or "").strip()[:outreach.MAX_BODY],
         "providers": [p.path for p in providers],
+        "language": lang,
+        "message_local": message_local if lang != "en" else "",
     }
     card = {
         "subject": draft["subject"],
@@ -369,7 +452,7 @@ USAGE_FIELDS = (
 )
 
 
-def reply(history, page_path=""):
+def reply(history, page_path="", channel="web"):
     """Run the agent over `history` and return (reply_text, extras).
 
     `history` is a list of {"role": "user"|"assistant", "content": str}.
@@ -380,7 +463,7 @@ def reply(history, page_path=""):
 
     client = anthropic.Anthropic()
     messages = [dict(m) for m in history]
-    system = SYSTEM_PROMPT + _page_context(page_path)
+    system = SYSTEM_PROMPT + _page_context(page_path) + (MAIL_CHANNEL if channel == "mail" else "")
     extras = {}
     text_parts = []
     tokens = {name: 0 for name in USAGE_FIELDS}
@@ -417,5 +500,20 @@ def reply(history, page_path=""):
             })
         messages.append({"role": "user", "content": results})
 
+    if not text_parts:
+        # Every round went on a tool and the rounds ran out: one more call, with
+        # tools off, so there is always an answer.
+        response = client.messages.create(
+            model=getattr(settings, "CONCIERGE_MODEL", MODEL),
+            max_tokens=MAX_TOKENS,
+            system=system,
+            tools=TOOLS,
+            tool_choice={"type": "none"},
+            messages=messages,
+        )
+        for name in USAGE_FIELDS:
+            tokens[name] += int(getattr(response.usage, name, 0) or 0)
+        text_parts += [b.text.strip() for b in response.content
+                       if b.type == "text" and b.text.strip()]
     extras["usage"] = {**tokens, "tools": tools_used}
     return "\n\n".join(text_parts), extras

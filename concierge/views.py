@@ -228,7 +228,13 @@ def enquiry(request):
     token = outreach.sign_confirmation({"draft": draft, "traveller": traveller})
     confirm_url = request.build_absolute_uri(f"/concierge/confirm/{token}")
     subject, body = outreach.build_confirmation(draft, providers, traveller, confirm_url)
-    if not mail.send(email, subject, body):
+    # The same approval as the concierge offers by mail: a client that knows
+    # agent actions shows a button, and replying "send" works anywhere.
+    label = ("Send the enquiry to " + ", ".join(p.title for p in providers)).replace('"', "'")
+    ident = inbound.offer(outreach.confirmation_id(token), token, email.lower(), label)
+    headers = mail.agent_headers()
+    headers["Agent-Action-Offer"] = f'id={ident}; label="{label}"; reply=send'
+    if not mail.send(email, subject, body, headers=headers):
         return JsonResponse(
             {"error": "We could not send the confirmation. Please try again."}, status=502
         )

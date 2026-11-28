@@ -194,6 +194,18 @@ def _pending(message, sender):
         record = json.loads(path.read_text(encoding="utf-8"))
         if record.get("sender") == sender:
             return ident, record
+    # A reply to the confirmation mail from the website: we did not write its
+    # Message-ID ourselves, so References cannot find it. One open offer for
+    # this person is unambiguous; with several, we ask rather than guess.
+    open_offers = []
+    for path in _actions().glob("*.json"):
+        if time.time() - path.stat().st_mtime > ACTION_MAX_AGE:
+            continue
+        record = json.loads(path.read_text(encoding="utf-8"))
+        if record.get("sender") == sender:
+            open_offers.append((path.stem, record))
+    if len(open_offers) == 1:
+        return open_offers[0]
     return None, None
 
 

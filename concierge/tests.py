@@ -752,6 +752,19 @@ class MailReplyTest(SimpleTestCase):
         self.assertEqual(to_traveller.args[0], "jane@example.com")
         self.assertIn("Sent to Cardy Adventures", to_traveller.args[2])
 
+    def test_the_websites_confirmation_mail_can_be_approved_by_reply(self):
+        token = outreach.sign_confirmation({
+            "draft": {"subject": "Jungle", "message": "Two of us.", "providers": [self.OPERATOR]},
+            "traveller": {"name": "Jane", "email": "jane@example.com"},
+        })
+        inbound.offer(outreach.confirmation_id(token), token, "jane@example.com", "Send it")
+
+        outcome, _, send = self.approve(text="verstuur",
+                                        headers={"references": ["<confirmation@resend>"]})
+
+        self.assertEqual(outcome, "")
+        self.assertIn("Sent to Cardy Adventures", send.call_args_list[-1].args[2])
+
     def test_a_test_setup_can_send_enquiries_to_itself(self):
         self.draft_reply()
         with mock.patch.dict("os.environ", {"CONCIERGE_ENQUIRY_REDIRECT": "me@example.com"}):

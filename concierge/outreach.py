@@ -205,6 +205,8 @@ def build_confirmation(draft, providers, traveller, confirm_url):
         "",
         confirm_url,
         "",
+        'Or reply to this mail with "send" (or "verstuur").',
+        "",
         "You will see the enquiry once more before it goes. After that each "
         "operator replies to you directly at this address — we are not in the "
         "middle of it, and there is nothing to pay us.",

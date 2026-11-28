@@ -255,6 +255,24 @@ class AgentUsageTest(SimpleTestCase):
         })
 
 
+class AgentLastWordTest(SimpleTestCase):
+    def test_when_the_tool_rounds_run_out_it_still_answers(self):
+        tool = SimpleNamespace(type="tool_use", name="search_guide", id="t", input={"query": "x"})
+        busy = SimpleNamespace(content=[tool], stop_reason="tool_use",
+                               usage=SimpleNamespace(input_tokens=1, output_tokens=1))
+        final = SimpleNamespace(content=[SimpleNamespace(type="text", text="Here you go.")],
+                                stop_reason="end_turn",
+                                usage=SimpleNamespace(input_tokens=1, output_tokens=1))
+        client = mock.Mock()
+        client.messages.create.side_effect = [busy] * agent.MAX_TOOL_ROUNDS + [final]
+        with mock.patch("anthropic.Anthropic", return_value=client), \
+             mock.patch.object(agent, "run_tool", return_value=("result", {})):
+            text, _ = agent.reply([{"role": "user", "content": "hi"}])
+
+        self.assertEqual(text, "Here you go.")
+        self.assertEqual(client.messages.create.call_args.kwargs["tool_choice"], {"type": "none"})
+
+
 class AgentToolTest(SimpleTestCase):
     def test_a_path_cannot_climb_out_of_the_content_tree(self):
         self.assertEqual(agent._clean_path("../../etc/passwd"), "")
@@ -677,6 +695,12 @@ class MailReplyTest(SimpleTestCase):
         self.assertIn("operator=world66.ai", headers["Agent"])
         self.assertIn("Kayak the Istián", body)
         self.assertEqual(usage.summary()["totals"]["turns"], 1)
+
+    def test_an_empty_answer_is_not_mailed(self):
+        outcome, _, send = self.run_handle(received(), reply=("  ", {"usage": {}}))
+
+        self.assertEqual(outcome, "empty reply")
+        send.assert_not_called()
 
     def test_the_agent_reads_the_subject_too(self):
         _, agent_reply, _ = self.run_handle(received(subject="7 dagen in Suriname",

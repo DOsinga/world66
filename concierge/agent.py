@@ -96,7 +96,8 @@ the rules above where they differ:
   fine for a list.
 - Up to 200 words. Answer everything they asked in this one mail; they may not
   write again soon.
-- The subject line is part of their message: it often names the place.
+- The subject line is part of their message: it often names the place. Don't
+  repeat it at the top of your reply.
 - Look in the guide first and suggest something concrete from what you know.
   Ask at most one question, at the end, and only if you cannot suggest anything
   without the answer.
@@ -441,5 +442,20 @@ def reply(history, page_path="", channel="web"):
             })
         messages.append({"role": "user", "content": results})
 
+    if not text_parts:
+        # Every round went on a tool and the rounds ran out: one more call, with
+        # tools off, so there is always an answer.
+        response = client.messages.create(
+            model=getattr(settings, "CONCIERGE_MODEL", MODEL),
+            max_tokens=MAX_TOKENS,
+            system=system,
+            tools=TOOLS,
+            tool_choice={"type": "none"},
+            messages=messages,
+        )
+        for name in USAGE_FIELDS:
+            tokens[name] += int(getattr(response.usage, name, 0) or 0)
+        text_parts += [b.text.strip() for b in response.content
+                       if b.type == "text" and b.text.strip()]
     extras["usage"] = {**tokens, "tools": tools_used}
     return "\n\n".join(text_parts), extras

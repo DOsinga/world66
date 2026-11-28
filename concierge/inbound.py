@@ -188,6 +188,9 @@ def handle(email_id):
         usage.record_turn(model, turn, started, channel="mail")
         return "agent failed"
     usage.record_turn(model, turn, started, extras, channel="mail")
+    if not text.strip():
+        usage.record("mail_ignored", reason="empty reply")
+        return "empty reply"
 
     subject, body = compose(message, text, extras)
     message_id = message.get("message_id") or ""

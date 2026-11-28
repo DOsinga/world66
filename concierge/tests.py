@@ -388,6 +388,7 @@ class DraftSigningTest(SimpleTestCase):
             "providers": [PROVIDER, "southamerica/suriname/paramaribo/invented_tours"],
             "subject": "Hello",
             "message": "Two of us in July.",
+            "message_local": "Met z'n tweeën in juli.",
         })
 
         self.assertEqual([p["path"] for p in card["providers"]], [PROVIDER])
@@ -899,3 +900,52 @@ class AgentHeaderTest(SimpleTestCase):
 
         headers = mail.agent_headers(on_behalf_of="jane@example.com")
         self.assertIn('on-behalf-of="jane@example.com"', headers["Agent"])
+
+
+class LanguageTest(SimpleTestCase):
+    CARDY = "southamerica/suriname/paramaribo/cardy_adventures"
+
+    def test_an_enquiry_to_a_dutch_speaking_operator_needs_the_dutch_text_too(self):
+        card, note = agent._build_draft({"providers": [self.CARDY], "subject": "Jungle",
+                                         "message": "Two of us, seven days."})
+        self.assertIsNone(card)
+        self.assertIn("Dutch", note)
+
+        card, _ = agent._build_draft({"providers": [self.CARDY], "subject": "Jungle",
+                                      "message": "Two of us, seven days.",
+                                      "message_local": "Met z'n tweeën, zeven dagen."})
+        draft = outreach.load_draft(card["token"])
+        self.assertEqual((draft["language"], draft["message_local"]),
+                         ("nl", "Met z'n tweeën, zeven dagen."))
+
+    def test_the_operator_reads_english_and_then_their_own_language(self):
+        provider = load_page(self.CARDY)
+        draft = {"subject": "Jungle", "message": "Two of us, seven days.",
+                 "language": "nl", "message_local": "Met z'n tweeën, zeven dagen."}
+        _, body = outreach.build_enquiry(provider, draft, {"name": "Jane", "email": "j@x.com"},
+                                         "https://world66.ai/x", "https://world66.ai/o")
+
+        english, dutch = body.split("--- Hetzelfde bericht in het Nederlands ---")
+        self.assertIn("found you on World66", english)
+        self.assertIn("Two of us, seven days.", english)
+        self.assertIn("vond u op World66", dutch)
+        self.assertIn("Met z'n tweeën, zeven dagen.", dutch)
+
+    def test_the_lines_around_the_agents_reply_follow_its_language(self):
+        lang, text = inbound.split_language("lang: nl\nHier is je aanvraag.")
+        self.assertEqual((lang, text), ("nl", "Hier is je aanvraag."))
+
+        token = outreach.sign_draft({"subject": "Jungle", "message": "Two of us.",
+                                     "providers": [self.CARDY], "language": "nl",
+                                     "message_local": "Met z'n tweeën."})
+        draft = {"token": token, "providers": [{"title": "Cardy Adventures", "path": self.CARDY}]}
+        with override_settings(CONCIERGE_DATA_DIR=tempfile.mkdtemp()):
+            _, body, headers = inbound.compose(received(), "lang: nl\nHier is hij.", {"draft": draft})
+
+        self.assertTrue(body.startswith("Hier is hij."))
+        self.assertIn("De aanvraag, aan Cardy Adventures:", body)
+        self.assertIn("Two of us.", body)
+        self.assertIn("Met z'n tweeën.", body)
+        self.assertIn('antwoord met "verstuur"', body)
+        self.assertIn("AI-assistent van World66", body)
+        self.assertIn("Agent-Action-Offer", headers)

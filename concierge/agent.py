@@ -19,7 +19,7 @@ from django.conf import settings
 
 from guide.models import CONTENT_DIR, build_city_tag_index, find_tagged_pois, load_page
 
-from . import outreach
+from . import languages, outreach
 
 MODEL = os.environ.get("CONCIERGE_MODEL", "claude-sonnet-5")
 MAX_TOKENS = 700
@@ -79,6 +79,9 @@ Getting in touch:
 - When the traveller wants to approach an operator, call `draft_enquiry`. Write
   the message in their voice, first person, with the facts an operator needs to
   quote: dates, numbers, what they want, anything that rules an option out.
+- The enquiry is always in English, whatever language you and the traveller
+  use, and where the operators' language is not English, add the same text in
+  their language as `message_local`. Talk to the traveller in their language.
 - The draft appears on screen with a form for their name and address. Say in
   one line that they review it there and confirm by email; do not repeat the
   draft in your message.
@@ -102,7 +105,9 @@ the rules above where they differ:
 - Look in the guide first and suggest something concrete from what you know.
   Ask at most one question, at the end, and only if you cannot suggest anything
   without the answer.
-- Write in the language they wrote in.
+- Write in the language they wrote in. Begin your reply with one line
+  `lang: xx`, the two-letter code of that language (en, nl, es, fr, de, pt,
+  it). It is removed before the mail goes out.
 - Earlier messages in the conversation appear quoted below their new text.
   Read them for context, and answer only the newest.
 - Nothing is shown as a card. When you call `save_brief`, sum the brief up in
@@ -116,6 +121,8 @@ the rules above where they differ:
   say it goes to operators the tool accepted.
 - Links are full addresses: https://world66.ai followed by the path.
 - Sign off with: World66 concierge
+- Never write the enquiry or the approval instructions into your reply: both
+  are added below it in their language.
 """
 
 TOOLS = [
@@ -187,10 +194,18 @@ TOOLS = [
                 "message": {
                     "type": "string",
                     "description": (
-                        "The enquiry itself, written as the traveller: what "
-                        "they want, when, how many, and what they need to know "
-                        "to decide. No greeting and no sign-off — those are "
-                        "added around it."
+                        "The enquiry itself, in English, written as the "
+                        "traveller: what they want, when, how many, and what "
+                        "they need to know to decide. No greeting and no "
+                        "sign-off — those are added around it."
+                    ),
+                },
+                "message_local": {
+                    "type": "string",
+                    "description": (
+                        "The same enquiry in the operators' own language, "
+                        "when that is not English (the `language` the tools "
+                        "give for each operator). Leave it out for English."
                     ),
                 },
             },
@@ -248,6 +263,7 @@ def _provider_summary(poi):
         "path": poi.path,
         "activity": poi.activity_label,
         "snippet": poi.meta.get("snippet", ""),
+        "language": languages.NAMES[languages.of_page(poi.path)],
     }
     for field in PROVIDER_FIELDS:
         value = poi.meta.get(field)
@@ -356,10 +372,23 @@ def _build_draft(tool_input):
         reasons = "; ".join(dropped) or "none of those are operators in the guide"
         return None, f"Nothing to send: {reasons}. Suggest other operators."
 
+    # Operators get English and their own language, so one draft cannot mix
+    # countries that speak different languages.
+    local = {languages.of_page(p.path) for p in providers}
+    if len(local) > 1:
+        return None, ("Those operators speak different languages. Write one enquiry per "
+                      "language: " + ", ".join(sorted(languages.NAMES[l] for l in local)) + ".")
+    lang = local.pop()
+    message_local = str(tool_input.get("message_local") or "").strip()[:outreach.MAX_BODY]
+    if lang != "en" and not message_local:
+        return None, (f"Add message_local: the same enquiry in {languages.NAMES[lang]}, the "
+                      "operators' language. The message itself stays in English.")
     draft = {
         "subject": str(tool_input.get("subject") or "").strip()[:outreach.MAX_SUBJECT],
         "message": str(tool_input.get("message") or "").strip()[:outreach.MAX_BODY],
         "providers": [p.path for p in providers],
+        "language": lang,
+        "message_local": message_local if lang != "en" else "",
     }
     card = {
         "subject": draft["subject"],

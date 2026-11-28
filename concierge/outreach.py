@@ -157,35 +157,41 @@ def record(entry, ledger=None):
 
 
 def build_enquiry(provider, draft, traveller, page_url, optout_url):
-    """The message an operator receives. The model wrote only `draft['message']`."""
+    """The message an operator receives: English, then their own language.
+
+    The model wrote only `message` (English) and `message_local`; everything
+    around them is fixed text from languages.OPERATOR.
+    """
+    from . import languages
     subject = str(draft.get("subject") or "").strip()[:MAX_SUBJECT] or (
-        f"Enquiry from a World66 traveller"
+        "Enquiry from a World66 traveller"
     )
-    message = str(draft.get("message") or "").strip()[:MAX_BODY]
     name = str(traveller.get("name") or "").strip()[:MAX_NAME] or "a traveller"
     email = traveller.get("email", "")
-    lines = [
-        f"Hello {provider.title},",
-        "",
-        f"{name} found you on World66 and asked us to pass this on:",
-        "",
-        message,
-        "",
-        f"— {name}",
-        "",
-        "You can reply to this mail and it goes straight to them, not to us. "
-        "What they need back is whether you can take it, when, and what it "
-        "costs.",
-        "",
-        "--",
-        f"Sent by the World66 concierge on behalf of {name} <{email}>.",
-        "World66 is a free travel guide. Your listing on it is editorial — you "
-        "are not paying for it, and we take no commission on anything you "
-        "arrange. We only pass the enquiry on.",
-        "",
-        f"Your listing: {page_url}",
-        f"No more enquiries like this: {optout_url}",
-    ]
+    lang = draft.get("language") or "en"
+    local = str(draft.get("message_local") or "").strip()[:MAX_BODY]
+
+    def part(code, message):
+        t = languages.operator_text(code)
+        return [
+            t["hello"].format(title=provider.title),
+            "",
+            t["intro"].format(name=name),
+            "",
+            message,
+            "",
+            f"— {name}",
+            "",
+            t["reply"].format(name=name),
+        ]
+
+    lines = part("en", str(draft.get("message") or "").strip()[:MAX_BODY])
+    if lang != "en" and local:
+        lines += ["", f"--- {languages.operator_text(lang)['same']} ---", ""] + part(lang, local)
+    lines += ["", "--", languages.operator_text("en")["about"].format(name=name, email=email)]
+    if lang != "en" and local:
+        lines += [languages.operator_text(lang)["about"].format(name=name, email=email)]
+    lines += ["", f"Your listing: {page_url}", f"No more enquiries like this: {optout_url}"]
     return subject, "\n".join(lines)
 
 

@@ -31,7 +31,7 @@ from pathlib import Path
 
 from django.conf import settings
 
-from . import agent, mail, outreach, usage
+from . import agent, languages, mail, outreach, usage
 
 logger = logging.getLogger(__name__)
 
@@ -249,7 +249,7 @@ def _actions():
     return folder
 
 
-def offer(message_id, token, sender, label):
+def offer(message_id, token, sender, label, lang="en"):
     """Remember what approving will do, for a day. Returns the offer's id."""
     folder = _actions()
     now = time.time()
@@ -258,7 +258,8 @@ def offer(message_id, token, sender, label):
             old.unlink(missing_ok=True)
     ident = action_id(message_id)
     (folder / f"{ident}.json").write_text(
-        json.dumps({"token": token, "sender": sender, "label": label}), encoding="utf-8")
+        json.dumps({"token": token, "sender": sender, "label": label, "lang": lang}),
+        encoding="utf-8")
     return ident
 
 
@@ -313,12 +314,23 @@ def _subject(message):
     return subject if subject.lower().startswith("re:") else "Re: " + subject
 
 
+def split_language(text):
+    """The model's reply starts with 'lang: xx'. Returns (code, text without it)."""
+    match = re.match(r"\s*lang:\s*([a-z]{2})\b[^\n]*\n?", text or "", re.I)
+    if not match:
+        return "en", (text or "").strip()
+    return match.group(1).lower(), text[match.end():].strip()
+
+
 def compose(message, text, extras):
     """The reply: the agent's text, and a drafted enquiry with how to approve it.
 
-    Returns (subject, body, extra headers).
+    Returns (subject, body, extra headers). The lines we add are in the
+    traveller's language; the enquiry is in English and the operators' own.
     """
-    body, headers = [text.strip()], {}
+    lang, text = split_language(text)
+    t = languages.traveller_text(lang)
+    body, headers = [text], {}
     draft = extras.get("draft")
     if draft:
         sender_name, sender = parseaddr(message.get("from") or "")
@@ -327,21 +339,14 @@ def compose(message, text, extras):
         token = outreach.sign_confirmation({"draft": signed, "traveller": traveller})
         names = ", ".join(p["title"] for p in draft.get("providers") or [])
         label = f"Send the enquiry to {names}".replace('"', "'")
-        ident = offer(message.get("message_id") or "", token, sender.lower(), label)
+        ident = offer(message.get("message_id") or "", token, sender.lower(), label, lang)
         headers["Agent-Action-Offer"] = f'id={ident}; label="{label}"; reply=send'
-        body += [
-            "",
-            f"The enquiry, to {names}:",
-            "",
-            f"Subject: {signed.get('subject', '')}",
-            "",
-            signed.get("message", ""),
-            "",
-            'If it is right, reply with "send" (or "verstuur") and it goes to them, '
-            "with your address to reply to. Nothing is sent until you do. "
-            "This stays open for a day.",
-        ]
-    body += ["", "--", agent.DISCLOSURE]
+        body += ["", t["enquiry"].format(names=names), "",
+                 f"Subject: {signed.get('subject', '')}", "", signed.get("message", "")]
+        if signed.get("message_local"):
+            body += ["", signed["message_local"]]
+        body += ["", t["approve"]]
+    body += ["", "--", t["disclosure"]]
     return _subject(message), "\n".join(body), headers
 
 
@@ -361,28 +366,27 @@ def carry_out(message, sender):
     """An approval by mail: send the enquiry, and say so. No model involved."""
     from .views import deliver
     ident, record = _pending(message, sender)
+    t = languages.traveller_text((record or {}).get("lang", "en"))
+    footer = "\n\n--\n" + t["disclosure"]
     if not record:
-        _reply(message, sender, "That enquiry is no longer open: it was sent already, or "
-               "more than a day has passed. Ask me to write it again.\n\n--\n"
-               + agent.DISCLOSURE)
+        _reply(message, sender, t["closed"] + footer)
         return "approval without an open offer"
     payload = outreach.load_confirmation(record["token"])
     if not payload:
+        _reply(message, sender, t["closed"] + footer)
         return "approval of an expired enquiry"
     sent, attempted, already = deliver(record["token"], payload, settings.CONCIERGE_SITE_URL)
     (_actions() / f"{ident}.json").unlink(missing_ok=True)
     if already:
-        text = "That enquiry has already gone out."
+        text = t["already"]
     elif sent:
-        names = ", ".join(p.title for p in sent)
-        text = (f"Sent to {names}. They reply to you directly at this address; "
-                "small operators can take a few days.")
+        text = t["sent"].format(names=", ".join(p.title for p in sent))
         failed = [p.title for p in attempted if p not in sent]
         if failed:
-            text += " It could not be sent to " + ", ".join(failed) + "."
+            text += " " + t["failed"].format(names=", ".join(failed))
     else:
-        text = "It could not be sent just now. Reply with \"send\" again in a while."
-    _reply(message, sender, text + "\n\n--\n" + agent.DISCLOSURE)
+        text = t["retry"]
+    _reply(message, sender, text + footer)
     return ""
 
 

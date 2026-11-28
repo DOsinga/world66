@@ -87,6 +87,25 @@ Getting in touch:
   guide. If one is dropped, say so plainly and offer another.
 """
 
+# Appended for a conversation by email. It overrides the chat-window rules above.
+MAIL_CHANNEL = """
+
+You are answering by email this time, not in the chat window. This overrides
+the rules above where they differ:
+- Plain text. No markdown: no asterisks, no backticks. Short dashed lines are
+  fine for a list.
+- Up to 200 words. Answer everything they asked in this one mail; they may not
+  write again soon.
+- Earlier messages in the conversation appear quoted below their new text.
+  Read them for context, and answer only the newest.
+- Nothing is shown as a card. When you call `save_brief`, sum the brief up in
+  two or three lines of your reply.
+- When you call `draft_enquiry`, a link to read and send it is added below your
+  reply. Tell them in one line to open it. Do not repeat the draft.
+- Links are full addresses: https://world66.ai followed by the path.
+- Sign off with: World66 concierge
+"""
+
 TOOLS = [
     {
         "name": "search_guide",
@@ -369,7 +388,7 @@ USAGE_FIELDS = (
 )
 
 
-def reply(history, page_path=""):
+def reply(history, page_path="", channel="web"):
     """Run the agent over `history` and return (reply_text, extras).
 
     `history` is a list of {"role": "user"|"assistant", "content": str}.
@@ -380,7 +399,7 @@ def reply(history, page_path=""):
 
     client = anthropic.Anthropic()
     messages = [dict(m) for m in history]
-    system = SYSTEM_PROMPT + _page_context(page_path)
+    system = SYSTEM_PROMPT + _page_context(page_path) + (MAIL_CHANNEL if channel == "mail" else "")
     extras = {}
     text_parts = []
     tokens = {name: 0 for name in USAGE_FIELDS}

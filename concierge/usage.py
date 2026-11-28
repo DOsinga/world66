@@ -60,6 +60,23 @@ def record(event, **fields):
         pass
 
 
+def record_turn(model, turn, started, extras=None, path="", channel="web"):
+    """A chat turn: counted and costed when it worked, an error when `extras` is None."""
+    import time
+    ms = int((time.monotonic() - started) * 1000)
+    if extras is None:
+        record("turn", status="error", turn=turn, model=model, ms=ms, channel=channel)
+        return
+    from .agent import USAGE_FIELDS
+    counts = extras.get("usage") or {}
+    tokens = {name: counts.get(name, 0) for name in USAGE_FIELDS}
+    record(
+        "turn", status="ok", turn=turn, path=path, model=model, ms=ms, channel=channel,
+        tools=counts.get("tools", []), draft=bool(extras.get("draft")),
+        cost=cost(model, tokens), **tokens,
+    )
+
+
 def _events(day):
     try:
         lines = (_directory() / f"{day.isoformat()}.jsonl").read_text(encoding="utf-8")

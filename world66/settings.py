@@ -46,6 +46,9 @@ CONCIERGE_MODEL = os.environ.get("CONCIERGE_MODEL", "claude-sonnet-5")
 # Unset CONCIERGE_STATS_KEY means nobody can open /concierge/stats.
 CONCIERGE_STATS_KEY = os.environ.get("CONCIERGE_STATS_KEY", "")
 CONCIERGE_DAILY_BUDGET = float(os.environ.get("CONCIERGE_DAILY_BUDGET", "10"))
+# Signs Resend's webhook for mail to the concierge; unset means the endpoint is shut.
+RESEND_WEBHOOK_SECRET = os.environ.get("RESEND_WEBHOOK_SECRET", "")
+CONCIERGE_SITE_URL = os.environ.get("CONCIERGE_SITE_URL", "https://world66.ai")
 # Beside the checkout in production, so a deploy leaves it alone. The test run
 # gets its own: the deploy script runs the tests on the live server.
 _SERVER_DATA = BASE_DIR.parent / "data"

@@ -7,12 +7,13 @@ from django.core import signing
 from django.core.cache import caches
 from django.http import Http404, JsonResponse
 from django.shortcuts import redirect, render
+from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
 
 from guide import github
 from guide.models import load_page
 
-from . import agent, mail, outreach, usage
+from . import agent, inbound, mail, outreach, usage
 from .preview import COOKIE_MAX_AGE, COOKIE_NAME, is_enabled, make_token, preview_key
 
 MAX_MESSAGES = 40
@@ -71,6 +72,29 @@ def preview(request):
     )
     response.headers["Referrer-Policy"] = "no-referrer"
     return response
+
+
+@csrf_exempt
+@require_POST
+def mail_inbound(request):
+    """Resend's webhook for mail to the concierge's address.
+
+    Answering takes as long as a chat turn, longer than a webhook should wait,
+    so this only checks the signature and hands the message on.
+    """
+    secret = (settings.RESEND_WEBHOOK_SECRET or "").strip()
+    if not secret:
+        raise Http404
+    if not inbound.signature_ok(request.headers, request.body, secret):
+        return JsonResponse({"error": "bad signature"}, status=401)
+    try:
+        event = json.loads(request.body.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return JsonResponse({"error": "malformed"}, status=400)
+    email_id = str((event.get("data") or {}).get("email_id") or "")
+    if event.get("type") == "email.received" and email_id:
+        inbound.handle_later(email_id)
+    return JsonResponse({"ok": True})
 
 
 def stats(request):
@@ -133,19 +157,12 @@ def chat(request):
     try:
         text, extras = agent.reply(history, path)
     except Exception:
-        usage.record("turn", status="error", turn=turn, model=model,
-                     ms=int((time.monotonic() - started) * 1000))
+        usage.record_turn(model, turn, started)
         return JsonResponse(
             {"error": "The concierge could not answer just now. Please try again."},
             status=502,
         )
-    counts = extras.get("usage") or {}
-    tokens = {name: counts.get(name, 0) for name in agent.USAGE_FIELDS}
-    usage.record(
-        "turn", status="ok", turn=turn, path=logged_path, model=model,
-        ms=int((time.monotonic() - started) * 1000), tools=counts.get("tools", []),
-        draft=bool(extras.get("draft")), cost=usage.cost(model, tokens), **tokens,
-    )
+    usage.record_turn(model, turn, started, extras, path=logged_path)
     return JsonResponse({
         "reply": text,
         "brief": extras.get("brief"),
@@ -280,6 +297,7 @@ def confirm(request, token):
             message_id = mail.send(
                 outreach.provider_email(provider), subject, body,
                 reply_to=traveller.get("email", ""),
+                headers=mail.agent_headers(on_behalf_of=traveller.get("email", "")),
             )
             outreach.record(
                 outreach.ledger_entry(provider, traveller, draft, token, message_id),

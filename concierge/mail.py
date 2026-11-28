@@ -37,13 +37,27 @@ def is_configured():
     return bool(api_key())
 
 
-def send(to, subject, text, reply_to=""):
+# The agent-mail convention (docs: meelboek docs/agent-mail.md): every message
+# the concierge writes says it comes from an agent, and who runs it.
+AGENT = "World66 concierge; operator=world66.ai; info=https://world66.ai"
+
+
+def agent_headers(replied=False, on_behalf_of=""):
+    value = AGENT + (f'; on-behalf-of="{on_behalf_of}"' if on_behalf_of else "")
+    return {
+        "Auto-Submitted": "auto-replied" if replied else "auto-generated",
+        "Agent": value,
+    }
+
+
+def send(to, subject, text, reply_to="", headers=None):
     """Send one message. Returns the provider's message id, or "" on failure."""
     payload = {
         "from": from_address(),
         "to": [to],
         "subject": subject,
         "text": text,
+        "headers": headers or agent_headers(),
     }
     if reply_to:
         payload["reply_to"] = reply_to

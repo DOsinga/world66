@@ -1,4 +1,5 @@
 import json
+import re
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -6,7 +7,7 @@ from unittest import mock
 
 from django.test import RequestFactory, SimpleTestCase, override_settings
 
-from concierge import agent, mail, outreach, usage, views
+from concierge import agent, inbound, mail, outreach, usage, views
 from concierge.preview import COOKIE_NAME, make_token
 from guide.models import load_page
 
@@ -560,3 +561,172 @@ class ConfirmAndSendTest(SimpleTestCase):
 
         self.assertEqual(response.status_code, 400)
         send.assert_not_called()
+
+
+def _signed(body, secret_bytes=b"0123456789abcdef", stamp=None):
+    import base64, hashlib, hmac, time as _time
+    stamp = str(stamp or int(_time.time()))
+    sig = base64.b64encode(hmac.new(secret_bytes, f"msg_1.{stamp}.".encode() + body,
+                                    hashlib.sha256).digest()).decode()
+    secret = "whsec_" + base64.b64encode(secret_bytes).decode()
+    return secret, {"svix-id": "msg_1", "svix-timestamp": stamp, "svix-signature": f"v1,{sig}"}
+
+
+class WebhookSignatureTest(SimpleTestCase):
+    def test_a_correct_signature_passes(self):
+        body = b'{"type": "email.received"}'
+        secret, headers = _signed(body)
+        self.assertTrue(inbound.signature_ok(headers, body, secret))
+
+    def test_a_changed_body_or_old_timestamp_fails(self):
+        body = b'{"type": "email.received"}'
+        secret, headers = _signed(body)
+        self.assertFalse(inbound.signature_ok(headers, body + b" ", secret))
+        secret, headers = _signed(body, stamp=1_000_000)
+        self.assertFalse(inbound.signature_ok(headers, body, secret))
+
+    def test_the_endpoint_is_shut_without_a_secret_and_refuses_bad_signatures(self):
+        self.assertEqual(self.client.post("/concierge/mail", "{}",
+                                          content_type="application/json").status_code, 404)
+        with override_settings(RESEND_WEBHOOK_SECRET="whsec_" + "a" * 24):
+            response = self.client.post("/concierge/mail", "{}", content_type="application/json")
+        self.assertEqual(response.status_code, 401)
+
+    def test_a_signed_event_is_handed_on(self):
+        body = json.dumps({"type": "email.received", "data": {"email_id": "abc-1"}}).encode()
+        secret, headers = _signed(body)
+        extra = {f"HTTP_{k.upper().replace('-', '_')}": v for k, v in headers.items()}
+        with override_settings(RESEND_WEBHOOK_SECRET=secret), \
+             mock.patch.object(inbound, "handle_later") as later:
+            response = self.client.post("/concierge/mail", body,
+                                        content_type="application/json", **extra)
+        self.assertEqual(response.status_code, 200)
+        later.assert_called_once_with("abc-1")
+
+
+def received(**overrides):
+    message = {
+        "from": "Jane Traveller <jane@example.com>",
+        "to": ["concierge@world66.ai"],
+        "received_for": [],
+        "subject": "Ometepe in March",
+        "message_id": "<m2@example.com>",
+        "text": "Two of us, four days on Ometepe in March. Volcano or kayak?",
+        "authentication": {"spf": "pass", "dkim": "pass", "dmarc": "pass"},
+        "headers": {"references": ["<m1@example.com>"]},
+    }
+    message.update(overrides)
+    return message
+
+
+class MailRefusalTest(SimpleTestCase):
+    def test_an_ordinary_verified_mail_is_answered(self):
+        self.assertEqual(inbound.refusal(received()), "")
+
+    def test_mail_we_cannot_verify_is_not_answered(self):
+        message = received(authentication={"spf": "pass", "dkim": "fail", "dmarc": "fail"})
+        self.assertEqual(inbound.refusal(message), "sender not verified")
+
+    def test_machinery_and_lists_are_not_answered(self):
+        self.assertEqual(inbound.refusal(received(headers={"auto-submitted": "auto-replied"})),
+                         "automated")
+        self.assertEqual(inbound.refusal(received(headers={"list-id": "<x.example.com>"})),
+                         "mailing list")
+        self.assertEqual(inbound.refusal(received(headers={"precedence": "bulk"})),
+                         "mailing list")
+
+    def test_another_agent_is_answered_but_not_forever(self):
+        agentish = {"auto-submitted": "auto-replied", "agent": "Trip bot; operator=example.com"}
+        self.assertEqual(inbound.refusal(received(headers=agentish)), "")
+        long = dict(agentish, references=[f"<{n}@x>" for n in range(12)])
+        self.assertEqual(inbound.refusal(received(headers=long)), "thread too long")
+
+    def test_mail_for_someone_else_or_from_ourselves_is_not_answered(self):
+        self.assertEqual(inbound.refusal(received(to=["richard@world66.ai"])),
+                         "not addressed to the concierge")
+        self.assertEqual(inbound.refusal(received(**{"from": "Richard <richard@world66.ai>"})),
+                         "from ourselves")
+
+
+class MailReplyTest(SimpleTestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        override = override_settings(CONCIERGE_DATA_DIR=self.tmp.name)
+        override.enable()
+        self.addCleanup(override.disable)
+
+    def run_handle(self, message, reply=("Kayak the Istián. World66 concierge", {"usage": {}})):
+        with mock.patch.object(inbound, "fetch", return_value=message), \
+             mock.patch.object(agent, "reply", return_value=reply) as agent_reply, \
+             mock.patch.object(mail, "send", return_value="sent-1") as send:
+            outcome = inbound.handle("abc-1")
+        return outcome, agent_reply, send
+
+    def test_the_reply_goes_in_the_same_thread_and_says_it_is_an_agent(self):
+        outcome, agent_reply, send = self.run_handle(received())
+
+        self.assertEqual(outcome, "")
+        self.assertEqual(agent_reply.call_args.kwargs["channel"], "mail")
+        to, subject, body = send.call_args.args
+        headers = send.call_args.kwargs["headers"]
+        self.assertEqual((to, subject), ("jane@example.com", "Re: Ometepe in March"))
+        self.assertEqual(headers["In-Reply-To"], "<m2@example.com>")
+        self.assertEqual(headers["References"], "<m1@example.com> <m2@example.com>")
+        self.assertEqual(headers["Auto-Submitted"], "auto-replied")
+        self.assertIn("operator=world66.ai", headers["Agent"])
+        self.assertIn("Kayak the Istián", body)
+        self.assertEqual(usage.summary()["totals"]["turns"], 1)
+
+    def test_a_drafted_enquiry_comes_with_a_link_to_send_it(self):
+        token = outreach.sign_draft({"subject": "Kayak", "message": "Two of us.",
+                                     "providers": ["northamerica/nicaragua/x"]})
+        draft = {"token": token, "providers": [{"title": "Volcancito", "path": "x"}]}
+        _, _, send = self.run_handle(received(), reply=("Here it is.", {"draft": draft}))
+
+        body = send.call_args.args[2]
+        self.assertIn("Your enquiry to Volcancito is ready", body)
+        link = re.search(r"/concierge/confirm/(\S+)", body).group(1)
+        payload = outreach.load_confirmation(link)
+        self.assertEqual(payload["traveller"]["email"], "jane@example.com")
+        self.assertEqual(payload["draft"]["message"], "Two of us.")
+
+    def test_a_refused_mail_costs_nothing_and_is_counted(self):
+        outcome, agent_reply, send = self.run_handle(
+            received(authentication={"dmarc": "fail"}))
+
+        self.assertEqual(outcome, "sender not verified")
+        agent_reply.assert_not_called()
+        send.assert_not_called()
+
+    def test_a_webhook_delivered_twice_is_answered_once(self):
+        with mock.patch.object(inbound, "handle") as handle, \
+             mock.patch("threading.Thread") as thread:
+            inbound.handle_later("abc-2")
+            inbound.handle_later("abc-2")
+        self.assertEqual(thread.call_count, 1)
+
+
+class AgentHeaderTest(SimpleTestCase):
+    def test_every_mail_says_it_comes_from_an_agent(self):
+        sent = {}
+
+        class Response:
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def read(self):
+                return b'{"id": "x"}'
+
+        def fake_open(request, timeout):
+            sent.update(json.loads(request.data))
+            return Response()
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_open):
+            mail.send("op@example.com", "Hi", "Text")
+        self.assertEqual(sent["headers"]["Auto-Submitted"], "auto-generated")
+        self.assertTrue(sent["headers"]["Agent"].startswith("World66 concierge;"))
+
+        headers = mail.agent_headers(on_behalf_of="jane@example.com")
+        self.assertIn('on-behalf-of="jane@example.com"', headers["Agent"])

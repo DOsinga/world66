@@ -1,4 +1,5 @@
 import json
+import os
 import secrets
 import time
 
@@ -279,23 +280,46 @@ def confirm(request, token):
         return render(request, "concierge/confirm.html",
                       dict(context, failed=True), status=503)
 
+    base_url = request.build_absolute_uri("/").rstrip("/")
+    sent, providers, already = deliver(token, payload, base_url)
+    if already:
+        context["already"] = True
+        return render(request, "concierge/confirm.html", context)
+
+    return render(request, "concierge/sent.html", {
+        "sent": sent,
+        "failed": [p for p in providers if p not in sent],
+        "traveller": traveller,
+    })
+
+
+def deliver(token, payload, base_url):
+    """Send a confirmed enquiry to every operator that has not had it yet.
+
+    Returns (sent, attempted, already): the operators it reached, the ones it
+    tried, and whether all of them had already been sent this enquiry. Used by
+    the confirm page and by an approval that arrives by mail.
+    """
+    draft = payload.get("draft") or {}
+    traveller = payload.get("traveller") or {}
+    providers, _ = outreach.resolve_providers(draft.get("providers"))
     sent = []
     with outreach.locked_ledger() as ledger:
         sent_paths = outreach.sent_provider_paths(token, ledger)
         providers = [p for p in providers if p.path not in sent_paths]
         if not providers:
-            context["already"] = True
-            return render(request, "concierge/confirm.html", context)
-
+            return [], [], True
         for provider in providers:
-            page_url = request.build_absolute_uri(f"/{provider.path}")
+            page_url = f"{base_url}/{provider.path}"
             optout_token = signing.dumps(provider.path, salt=outreach.OPTOUT_SALT)
-            optout_url = request.build_absolute_uri(f"/concierge/no-enquiries/{optout_token}")
+            optout_url = f"{base_url}/concierge/no-enquiries/{optout_token}"
             subject, body = outreach.build_enquiry(
                 provider, draft, traveller, page_url, optout_url
             )
+            # For testing: every operator enquiry goes to this address instead.
+            redirect = os.environ.get("CONCIERGE_ENQUIRY_REDIRECT", "").strip()
             message_id = mail.send(
-                outreach.provider_email(provider), subject, body,
+                redirect or outreach.provider_email(provider), subject, body,
                 reply_to=traveller.get("email", ""),
                 headers=mail.agent_headers(on_behalf_of=traveller.get("email", "")),
             )
@@ -305,13 +329,8 @@ def confirm(request, token):
             )
             if message_id:
                 sent.append(provider)
-
     usage.record("sent", providers=len(sent))
-    return render(request, "concierge/sent.html", {
-        "sent": sent,
-        "failed": [p for p in providers if p not in sent],
-        "traveller": traveller,
-    })
+    return sent, providers, False
 
 
 def no_enquiries(request, token):

@@ -710,18 +710,82 @@ class MailReplyTest(SimpleTestCase):
         self.assertIn("7 dagen in Suriname", question)
         self.assertIn("Kun je 2 leuke tours voorstellen", question)
 
-    def test_a_drafted_enquiry_comes_with_a_link_to_send_it(self):
-        token = outreach.sign_draft({"subject": "Kayak", "message": "Two of us.",
-                                     "providers": ["northamerica/nicaragua/x"]})
-        draft = {"token": token, "providers": [{"title": "Volcancito", "path": "x"}]}
-        _, _, send = self.run_handle(received(), reply=("Here it is.", {"draft": draft}))
+    OPERATOR = "southamerica/suriname/paramaribo/cardy_adventures"
+
+    def draft_reply(self):
+        token = outreach.sign_draft({"subject": "Jungle, 7 days", "message": "Two of us.",
+                                     "providers": [self.OPERATOR]})
+        draft = {"token": token, "providers": [{"title": "Cardy Adventures",
+                                                "path": self.OPERATOR}]}
+        return self.run_handle(received(), reply=("Here it is.", {"draft": draft}))
+
+    def test_a_drafted_enquiry_is_shown_and_offered_for_approval(self):
+        _, _, send = self.draft_reply()
 
         body = send.call_args.args[2]
-        self.assertIn("Your enquiry to Volcancito is ready", body)
-        link = re.search(r"/concierge/confirm/(\S+)", body).group(1)
-        payload = outreach.load_confirmation(link)
-        self.assertEqual(payload["traveller"]["email"], "jane@example.com")
-        self.assertEqual(payload["draft"]["message"], "Two of us.")
+        offer = send.call_args.kwargs["headers"]["Agent-Action-Offer"]
+        self.assertIn("The enquiry, to Cardy Adventures", body)
+        self.assertIn("Two of us.", body)
+        self.assertIn('reply with "send"', body)
+        self.assertNotIn("/concierge/confirm/", body)
+        self.assertRegex(offer, r'^id=[0-9a-f]{16}; label="Send the enquiry to Cardy Adventures"; reply=send$')
+
+    def approve(self, **overrides):
+        ledger = Path(self.tmp.name) / "enq.jsonl"
+        reply = received(**{"message_id": "<m3@example.com>", "subject": "Re: Ometepe in March",
+                            "headers": {"references": ["<m1@example.com>", "<m2@example.com>",
+                                                       "<ours@world66.ai>"]},
+                            **overrides})
+        with mock.patch.dict("os.environ", {"CONCIERGE_LEDGER": str(ledger)}):
+            return self.run_handle(reply)
+
+    def test_replying_send_sends_it_without_asking_the_model(self):
+        self.draft_reply()
+
+        outcome, agent_reply, send = self.approve(text="Send!\n\nOn Fri, Jane wrote:\n> stuff")
+
+        self.assertEqual(outcome, "")
+        agent_reply.assert_not_called()
+        to_operator, to_traveller = send.call_args_list
+        self.assertEqual(to_operator.kwargs["reply_to"], "jane@example.com")
+        self.assertIn('on-behalf-of="jane@example.com"', to_operator.kwargs["headers"]["Agent"])
+        self.assertEqual(to_traveller.args[0], "jane@example.com")
+        self.assertIn("Sent to Cardy Adventures", to_traveller.args[2])
+
+    def test_a_test_setup_can_send_enquiries_to_itself(self):
+        self.draft_reply()
+        with mock.patch.dict("os.environ", {"CONCIERGE_ENQUIRY_REDIRECT": "me@example.com"}):
+            _, _, send = self.approve(text="verstuur")
+
+        self.assertEqual(send.call_args_list[0].args[0], "me@example.com")
+
+    def test_the_meelboek_button_approves_through_its_header(self):
+        _, _, send = self.draft_reply()
+        ident = re.search(r"id=(\w+)", send.call_args.kwargs["headers"]["Agent-Action-Offer"]).group(1)
+
+        outcome, _, send = self.approve(text="send", headers={"agent-action": ident})
+
+        self.assertEqual(outcome, "")
+        self.assertIn("Sent to Cardy Adventures", send.call_args_list[-1].args[2])
+
+    def test_a_send_quoted_further_down_is_not_an_approval(self):
+        self.draft_reply()
+
+        outcome, agent_reply, _ = self.approve(
+            text="Can you make it three people?\n\n> send")
+
+        self.assertEqual(outcome, "")
+        agent_reply.assert_called_once()
+
+    def test_only_the_person_it_was_offered_to_can_approve(self):
+        self.draft_reply()
+
+        outcome, _, send = self.approve(**{"from": "Mallory <mallory@example.com>",
+                                           "text": "send"})
+
+        self.assertEqual(outcome, "approval without an open offer")
+        self.assertEqual(send.call_count, 1)  # only the 'no longer open' note
+        self.assertIn("no longer open", send.call_args.args[2])
 
     def test_a_refused_mail_costs_nothing_and_is_counted(self):
         outcome, agent_reply, send = self.run_handle(

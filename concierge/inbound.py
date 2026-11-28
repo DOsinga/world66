@@ -23,6 +23,7 @@ import os
 import re
 import threading
 import time
+from datetime import datetime, timezone
 import urllib.error
 import urllib.request
 from email.utils import parseaddr
@@ -139,41 +140,173 @@ def _text(message):
     return (f"Subject: {subject}\n\n" if subject else "") + text.strip()[:MAX_TEXT]
 
 
+# Words that approve an offered action, as the first line of a reply.
+APPROVE = re.compile(
+    r"^(send|send it|yes,? send( it)?|verstuur|versturen|verstuur maar|stuur maar|"
+    r"ja,? verstuur( maar)?|ja,? stuur( maar)?|envoyer|enviar|senden)[.!]*$",
+    re.I,
+)
+QUOTE_START = re.compile(
+    r"^(>|On .{3,200}wrote:|Op .{3,200}schreef|El .{3,200}escribió:|Am .{3,200}schrieb|"
+    r"-----Original|From: |Van: |De: )"
+)
+ACTION_MAX_AGE = 60 * 60 * 24
+
+
+def action_id(message_id):
+    """Short, stable id for the action offered in reply to `message_id`.
+
+    The person's reply quotes their own earlier message in References, so the
+    same id is found again without anything to look up but this.
+    """
+    return hashlib.sha256(message_id.encode()).hexdigest()[:16]
+
+
+def _actions():
+    folder = Path(settings.CONCIERGE_DATA_DIR) / "actions"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def offer(message_id, token, sender, label):
+    """Remember what approving will do, for a day. Returns the offer's id."""
+    folder = _actions()
+    now = time.time()
+    for old in folder.glob("*.json"):
+        if now - old.stat().st_mtime > ACTION_MAX_AGE:
+            old.unlink(missing_ok=True)
+    ident = action_id(message_id)
+    (folder / f"{ident}.json").write_text(
+        json.dumps({"token": token, "sender": sender, "label": label}), encoding="utf-8")
+    return ident
+
+
+def _pending(message, sender):
+    """The action this reply can approve, as (id, record), or (None, None)."""
+    wanted = [_header(message, "agent-action").strip()]
+    wanted += [action_id(ref) for ref in _references(message)]
+    for ident in wanted:
+        if not re.fullmatch(r"[0-9a-f]{16}", ident or ""):
+            continue
+        path = _actions() / f"{ident}.json"
+        if not path.exists() or time.time() - path.stat().st_mtime > ACTION_MAX_AGE:
+            continue
+        record = json.loads(path.read_text(encoding="utf-8"))
+        if record.get("sender") == sender:
+            return ident, record
+    return None, None
+
+
+def new_text(message):
+    """What the person wrote this time, without the quoted conversation below."""
+    text = message.get("text") or re.sub(r"<[^>]+>", " ", message.get("html") or "")
+    lines = []
+    for line in text.splitlines():
+        if QUOTE_START.match(line.strip()):
+            break
+        lines.append(line)
+    return "\n".join(lines).strip()
+
+
+def approves(message):
+    if _header(message, "agent-action").strip():
+        return True
+    first = next((l.strip() for l in new_text(message).splitlines() if l.strip()), "")
+    return bool(APPROVE.match(first))
+
+
+def _subject(message):
+    subject = message.get("subject") or "Your question"
+    return subject if subject.lower().startswith("re:") else "Re: " + subject
+
+
 def compose(message, text, extras):
-    """The reply: the agent's text, and the link to send a drafted enquiry."""
-    body = [text.strip()]
+    """The reply: the agent's text, and a drafted enquiry with how to approve it.
+
+    Returns (subject, body, extra headers).
+    """
+    body, headers = [text.strip()], {}
     draft = extras.get("draft")
     if draft:
         sender_name, sender = parseaddr(message.get("from") or "")
-        traveller = {"name": sender_name or sender.split("@")[0], "email": sender}
-        token = outreach.sign_confirmation({
-            "draft": outreach.load_draft(draft["token"]), "traveller": traveller,
-        })
+        traveller = {"name": sender_name or sender.split("@")[0], "email": sender.lower()}
+        signed = outreach.load_draft(draft["token"])
+        token = outreach.sign_confirmation({"draft": signed, "traveller": traveller})
         names = ", ".join(p["title"] for p in draft.get("providers") or [])
+        label = f"Send the enquiry to {names}".replace('"', "'")
+        ident = offer(message.get("message_id") or "", token, sender.lower(), label)
+        headers["Agent-Action-Offer"] = f'id={ident}; label="{label}"; reply=send'
         body += [
             "",
-            f"Your enquiry to {names} is ready. Read it and send it here:",
-            f"{settings.CONCIERGE_SITE_URL}/concierge/confirm/{token}",
-            "The link works for a day. Operators reply to you directly.",
+            f"The enquiry, to {names}:",
+            "",
+            f"Subject: {signed.get('subject', '')}",
+            "",
+            signed.get("message", ""),
+            "",
+            'If it is right, reply with "send" (or "verstuur") and it goes to them, '
+            "with your address to reply to. Nothing is sent until you do. "
+            "This stays open for a day.",
         ]
     body += ["", "--", agent.DISCLOSURE]
-    subject = message.get("subject") or "Your question"
-    if not subject.lower().startswith("re:"):
-        subject = "Re: " + subject
-    return subject, "\n".join(body)
+    return _subject(message), "\n".join(body), headers
+
+
+def _reply(message, sender, body, extra=None):
+    message_id = message.get("message_id") or ""
+    headers = mail.agent_headers(replied=True)
+    if message_id:
+        headers.update({
+            "In-Reply-To": message_id,
+            "References": " ".join(_references(message) + [message_id]).strip(),
+        })
+    headers.update(extra or {})
+    mail.send(sender, _subject(message), body, headers=headers)
+
+
+def carry_out(message, sender):
+    """An approval by mail: send the enquiry, and say so. No model involved."""
+    from .views import deliver
+    ident, record = _pending(message, sender)
+    if not record:
+        _reply(message, sender, "That enquiry is no longer open: it was sent already, or "
+               "more than a day has passed. Ask me to write it again.\n\n--\n"
+               + agent.DISCLOSURE)
+        return "approval without an open offer"
+    payload = outreach.load_confirmation(record["token"])
+    if not payload:
+        return "approval of an expired enquiry"
+    sent, attempted, already = deliver(record["token"], payload, settings.CONCIERGE_SITE_URL)
+    (_actions() / f"{ident}.json").unlink(missing_ok=True)
+    if already:
+        text = "That enquiry has already gone out."
+    elif sent:
+        names = ", ".join(p.title for p in sent)
+        text = (f"Sent to {names}. They reply to you directly at this address; "
+                "small operators can take a few days.")
+        failed = [p.title for p in attempted if p not in sent]
+        if failed:
+            text += " It could not be sent to " + ", ".join(failed) + "."
+    else:
+        text = "It could not be sent just now. Reply with \"send\" again in a while."
+    _reply(message, sender, text + "\n\n--\n" + agent.DISCLOSURE)
+    return ""
 
 
 def handle(email_id):
     """Answer one received message, or record why not."""
     message = fetch(email_id)
     reason = refusal(message)
-    if not reason and usage.over_budget():
-        reason = "over budget"
     sender = parseaddr(message.get("from") or "")[1].lower()
     if not reason:
         from .views import _rate_limited
         if _rate_limited(f"concierge-mail:{sender}", SENDER_RATE, 60 * 60 * 24):
             reason = "sender over limit"
+    # An approval costs no model call, so the budget does not hold it up.
+    if not reason and approves(message):
+        return carry_out(message, sender)
+    if not reason and usage.over_budget():
+        reason = "over budget"
     if reason:
         usage.record("mail_ignored", reason=reason)
         return reason
@@ -192,13 +325,8 @@ def handle(email_id):
         usage.record("mail_ignored", reason="empty reply")
         return "empty reply"
 
-    subject, body = compose(message, text, extras)
-    message_id = message.get("message_id") or ""
-    references = " ".join(_references(message) + [message_id]).strip()
-    headers = mail.agent_headers(replied=True)
-    if message_id:
-        headers.update({"In-Reply-To": message_id, "References": references})
-    mail.send(sender, subject, body, headers=headers)
+    _, body, extra = compose(message, text, extras)
+    _reply(message, sender, body, extra)
     return ""
 
 

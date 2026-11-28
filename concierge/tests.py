@@ -255,6 +255,14 @@ class AgentUsageTest(SimpleTestCase):
         })
 
 
+class SearchFallbackTest(SimpleTestCase):
+    def test_a_destination_is_found_by_name_when_the_index_has_nothing(self):
+        with mock.patch("guide.views._search_results", return_value=[]):
+            result = agent.tool_search_guide("Suriname")
+
+        self.assertIn("southamerica/suriname", result)
+
+
 class AgentLastWordTest(SimpleTestCase):
     def test_when_the_tool_rounds_run_out_it_still_answers(self):
         tool = SimpleNamespace(type="tool_use", name="search_guide", id="t", input={"query": "x"})

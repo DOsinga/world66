@@ -12,6 +12,7 @@ back with each turn.
 """
 
 import json
+import re
 import os
 
 from django.conf import settings
@@ -255,10 +256,33 @@ def _provider_summary(poi):
     return out
 
 
+def _pages_named(query, depth=5):
+    """Destination pages whose file is named like the query ('Wales' -> wales.md).
+
+    A fallback for when the search index has nothing, so that an empty or stale
+    index never makes the concierge say the guide does not cover a country.
+    """
+    slug = re.sub(r"[^a-z0-9]+", "_", str(query or "").lower()).strip("_")
+    if not slug:
+        return []
+    found = []
+    for level in range(1, depth + 1):
+        for md in sorted(CONTENT_DIR.glob("/".join(["*"] * (level - 1) + [f"{slug}.md"]))):
+            page = load_page(str(md.relative_to(CONTENT_DIR))[:-3])
+            if page:
+                found.append({"title": page.title, "url": "/" + page.path,
+                              "page_type": page.page_type, "location": ""})
+        if found:
+            break
+    return found[:5]
+
+
 def tool_search_guide(query):
     from guide.views import _search_results
 
     results = _search_results(str(query or "")[:120])[:12]
+    if not results:
+        results = _pages_named(query)
     if not results:
         return "No pages matched. Try fewer or different words."
     return json.dumps([
